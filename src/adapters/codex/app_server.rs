@@ -147,6 +147,8 @@ fn valid_id(s: &str) -> bool {
 struct Connection {
     child: Box<dyn TokioChildWrapper>,
     input: ChildStdin,
+    read_buffer: Vec<u8>,
+    active_turn: Option<CodexTurnBinding>,
     output: BufReader<ChildStdout>,
     notifications: VecDeque<Value>,
     notification_bytes: usize,
@@ -213,20 +215,20 @@ impl Connection {
     }
     async fn read(&mut self) -> Result<Value> {
         let limit = self.wait_limit();
-        let cap = self.cap as u64 + 1;
+        let cap = (self.cap.saturating_sub(self.read_buffer.len()) + 1) as u64;
         let output = &mut self.output;
+        let buffer = &mut self.read_buffer;
         let done = within(limit, async move {
-            let mut line = Vec::new();
-            output.take(cap).read_until(b'\n', &mut line).await?;
-            Ok(line)
+            output.take(cap).read_until(b'\n', buffer).await
         })
         .await;
-        let line = self.settle(done)?;
-        if line.len() > self.cap || !line.ends_with(b"\n") {
+        self.settle(done)?;
+        if self.read_buffer.len() > self.cap || !self.read_buffer.ends_with(b"\n") {
             return Err(Error::Other(
                 "Codex app-server closed or exceeded message bound".into(),
             ));
         }
+        let line = std::mem::take(&mut self.read_buffer);
         serde_json::from_slice(&line)
             .map_err(|_| Error::Other("Malformed Codex app-server message".into()))
     }
@@ -247,6 +249,15 @@ impl Connection {
                     .get("result")
                     .cloned()
                     .ok_or_else(|| Error::Other("Missing app-server result".into()));
+            }
+            // A cancelled request may leave its own response in flight. It is not a server request.
+            if value.get("method").is_none()
+                && value
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|old| old <= self.next_id)
+            {
+                continue;
             }
             if let Some(server_id) = value.get("id") {
                 // This adapter never silently approves server tool/permission requests.
@@ -401,6 +412,7 @@ impl Connection {
                     }
                 }
                 // No deduplication promise is inferred from clientUserMessageId. Run is never retried here.
+                self.active_turn = Some(binding.clone());
                 let result = self
                     .request(
                         "turn/start",
@@ -420,47 +432,98 @@ impl Connection {
                     return Ok(uncertain("turn_identity_mismatch"));
                 }
                 self.turn_phase();
-                loop {
-                    let value = match self.notifications.pop_front() {
-                        Some(v) => {
-                            self.notification_bytes = self
-                                .notification_bytes
-                                .saturating_sub(serde_json::to_vec(&v)?.len());
-                            v
-                        }
-                        None => self.read().await?,
-                    };
-                    if let Some(emit) = &self.progress {
-                        project_notification(
-                            &value,
-                            binding,
-                            &turn_id,
-                            &mut self.parse_state,
-                            &mut self.text_tracker,
-                            emit.as_ref(),
-                        );
-                    }
-                    if value.get("method").and_then(Value::as_str) == Some("turn/completed")
-                        && value.pointer("/params/threadId").and_then(Value::as_str)
-                            == Some(binding.thread_id.as_str())
-                        && value.pointer("/params/turn/id").and_then(Value::as_str)
-                            == Some(turn_id.as_str())
-                    {
-                        // Return only persisted exact-client correlation, not just a notification.
-                        self.request_phase();
-                        return self
-                            .inspect(&CodexTurnBinding {
-                                turn_id: Some(turn_id),
-                                ..binding.clone()
-                            })
-                            .await;
-                    }
-                    if let Some(id) = value.get("id") {
-                        self.send(json!({"id":id,"error":{"code":-32601,"message":"Unsupported server request"}})).await?;
-                    }
-                }
+                let exact = CodexTurnBinding {
+                    turn_id: Some(turn_id),
+                    ..binding.clone()
+                };
+                self.active_turn = Some(exact.clone());
+                self.await_terminal(&exact).await
             }
         }
+    }
+    async fn await_terminal(&mut self, binding: &CodexTurnBinding) -> Result<CodexTurnObservation> {
+        let turn_id = binding
+            .turn_id
+            .as_deref()
+            .ok_or_else(|| Error::Other("Missing active turn identity".into()))?;
+        loop {
+            let value = match self.notifications.pop_front() {
+                Some(v) => {
+                    self.notification_bytes = self
+                        .notification_bytes
+                        .saturating_sub(serde_json::to_vec(&v)?.len());
+                    v
+                }
+                None => self.read().await?,
+            };
+            if let Some(emit) = &self.progress {
+                project_notification(
+                    &value,
+                    binding,
+                    turn_id,
+                    &mut self.parse_state,
+                    &mut self.text_tracker,
+                    emit.as_ref(),
+                );
+            }
+            if value.get("method").and_then(Value::as_str) == Some("turn/completed")
+                && value.pointer("/params/threadId").and_then(Value::as_str)
+                    == Some(binding.thread_id.as_str())
+                && value.pointer("/params/turn/id").and_then(Value::as_str) == Some(turn_id)
+            {
+                // Return only persisted exact-client correlation, not just a notification.
+                self.request_phase();
+                return self
+                    .inspect(&CodexTurnBinding {
+                        turn_id: Some(turn_id.into()),
+                        ..binding.clone()
+                    })
+                    .await;
+            }
+            if let Some(id) = value.get("id") {
+                self.send(
+                    json!({"id":id,"error":{"code":-32601,"message":"Unsupported server request"}}),
+                )
+                .await?;
+            }
+        }
+    }
+    async fn interrupt_active(&mut self) -> Result<CodexTurnObservation> {
+        let Some(mut binding) = self.active_turn.clone() else {
+            return Ok(uncertain("cancelled_before_active_turn"));
+        };
+        if binding.turn_id.is_none() {
+            match self.inspect(&binding).await? {
+                CodexTurnObservation::Observed {
+                    binding: exact,
+                    status,
+                    text,
+                } => {
+                    if status != "inProgress" {
+                        return Ok(CodexTurnObservation::Observed {
+                            binding: exact,
+                            status,
+                            text,
+                        });
+                    }
+                    binding = exact;
+                }
+                other => return Ok(other),
+            }
+        }
+        if self
+            .request(
+                "turn/interrupt",
+                json!({"threadId":binding.thread_id,"turnId":binding.turn_id}),
+            )
+            .await
+            .is_err()
+        {
+            // Completion may race the interrupt. Only persisted exact terminal evidence can settle it.
+            return self.inspect(&binding).await;
+        }
+        // An interrupt ACK is not terminal evidence. Require the matching event and persisted correlation.
+        self.await_terminal(&binding).await
     }
 }
 fn classify(binding: &CodexTurnBinding, matches: &[Value]) -> CodexTurnObservation {
@@ -739,6 +802,8 @@ async fn perform(
     let mut connection = Connection {
         child,
         input,
+        read_buffer: Vec::new(),
+        active_turn: None,
         output: BufReader::new(output),
         notifications: VecDeque::new(),
         notification_bytes: 0,
@@ -791,7 +856,19 @@ async fn perform(
         } => Some(result),
     };
     let outcome = match finished {
-        None => uncertain("cancelled_requires_inspection"),
+        None => {
+            // Cancellation is a bounded protocol operation, not evidence that killing a process ended its turn.
+            connection.request_phase();
+            match tokio::time::timeout(Duration::from_secs(3), connection.interrupt_active()).await
+            {
+                Ok(Ok(CodexTurnObservation::Observed { status, .. })) if status == "inProgress" => {
+                    uncertain("cancel_terminal_not_observed")
+                }
+                Ok(Ok(value)) => value,
+                Ok(Err(_)) => uncertain("cancel_interrupt_or_verification_failed"),
+                Err(_) => uncertain("cancel_interrupt_deadline_requires_inspection"),
+            }
+        }
         Some(Ok(value)) => value,
         Some(Err(_)) if connection.deadline_exceeded => {
             uncertain("provider_deadline_requires_inspection")
@@ -851,7 +928,28 @@ for line in sys.stdin:
   if mode=='home-namespace' and m=='thread/start':
    with open(state,'w') as f:json.dump({'id':'turn-1','items':[{'type':'userMessage','clientId':'client-1'}],'status':'interrupted'},f)
   r={'thread':{'id':'foreign' if mode=='foreign' else 'thread-1','turns':[]}}
+ elif m=='turn/interrupt':
+  assert p=={'threadId':'thread-1','turnId':'turn-1'}
+  with open(log+'.interrupt','w') as f:json.dump(p,f)
+  t=json.load(open(state));t['status']='completed' if mode=='cancel-race' else 'interrupted'
+  if mode=='cancel-wrong-client':t['items'][0]['clientId']='foreign'
+  with open(state,'w') as f:json.dump(t,f)
+  if mode=='cancel-race':emit({'id':q['id'],'error':{'code':-32000}});continue
+  emit({'id':q['id'],'result':{}})
+  emit({'method':'turn/completed','params':{'threadId':'foreign','turn':{'id':'turn-1','status':'interrupted'}}})
+  if mode=='cancel-timeout':continue
+  emit({'method':'turn/completed','params':{'threadId':'thread-1','turn':{'id':'turn-1','status':'interrupted'}}});continue
  elif m=='turn/start':
+  if mode.startswith('cancel-'):
+   with open(state,'w') as f:json.dump({'id':'turn-1','items':[{'type':'userMessage','clientId':p['clientUserMessageId']}],'status':'inProgress'},f)
+   if mode=='cancel-partial-start-ack':
+    response=json.dumps({'id':q['id'],'result':{'turn':{'id':'turn-1'}}})+'\n'
+    sys.stdout.write(response[:8]);sys.stdout.flush()
+    import time;time.sleep(.1)
+    sys.stdout.write(response[8:]);sys.stdout.flush();continue
+   if mode=='cancel-lost-start-ack':
+    import time;time.sleep(.1)
+   emit({'id':q['id'],'result':{'turn':{'id':'turn-1'}}});continue
   with open(state,'w') as f:json.dump({'id':'turn-1','items':[{'type':'userMessage','clientId':p['clientUserMessageId']},{'type':'agentMessage','id':'answer','text':'OK'}],'status':'completed'},f)
   if mode=='lost-ack':sys.exit(0)
   emit({'id':q['id'],'result':{'turn':{'id':'turn-1'}}})
@@ -917,6 +1015,92 @@ for line in sys.stdin:
             },
             task: "Say OK".into(),
         }
+    }
+    #[tokio::test]
+    async fn cancellation_interrupts_only_exact_active_turn_and_verifies_persisted_terminal() {
+        for mode in [
+            "cancel-active",
+            "cancel-lost-start-ack",
+            "cancel-partial-start-ack",
+            "cancel-race",
+            "cancel-wrong-client",
+            "cancel-timeout",
+        ] {
+            let (dir, options) = fixture(mode);
+            let cancel = CancellationToken::new();
+            let trigger = cancel.clone();
+            let state = dir.path().join("state");
+            let task = tokio::spawn(async move {
+                prepare_codex_turn(
+                    options,
+                    Box::new(|id| Box::pin(async move { Ok(ack(id)) })),
+                    cancel,
+                )
+                .await
+                .unwrap()
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !state.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            trigger.cancel();
+            let result = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            let methods = std::fs::read_to_string(dir.path().join("methods")).unwrap();
+            assert_eq!(
+                methods.lines().filter(|m| *m == "turn/start").count(),
+                1,
+                "{mode}"
+            );
+            assert_eq!(
+                methods.lines().filter(|m| *m == "turn/interrupt").count(),
+                1,
+                "{mode}: {result:?}"
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(
+                    &std::fs::read_to_string(dir.path().join("methods.interrupt")).unwrap()
+                )
+                .unwrap(),
+                json!({"threadId":"thread-1","turnId":"turn-1"})
+            );
+            match mode {
+                "cancel-wrong-client" | "cancel-timeout" => assert!(
+                    matches!(result, CodexTurnObservation::Uncertain { .. }),
+                    "{mode}: {result:?}"
+                ),
+                _ => assert!(
+                    matches!(result, CodexTurnObservation::Observed { binding, status, .. } if binding.turn_id.as_deref()==Some("turn-1") && status==if mode=="cancel-race" {"completed"} else {"interrupted"}),
+                    "{mode}"
+                ),
+            }
+        }
+    }
+    #[tokio::test]
+    async fn cancellation_before_durable_admission_never_dispatches_or_interrupts() {
+        let (dir, options) = fixture("completed");
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let result = prepare_codex_turn(
+            options,
+            Box::new(move |_| {
+                Box::pin(async move {
+                    trigger.cancel();
+                    std::future::pending::<Result<CodexPreparedRun>>().await
+                })
+            }),
+            cancel,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, CodexTurnObservation::Uncertain { .. }));
+        let methods = std::fs::read_to_string(dir.path().join("methods")).unwrap();
+        assert!(!methods.contains("turn/start") && !methods.contains("turn/interrupt"));
     }
     #[tokio::test]
     async fn configured_prepare_and_config_free_inspect_share_one_persistent_home() {
