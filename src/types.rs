@@ -122,17 +122,24 @@ pub struct CodexOptions {
     pub additional_directories: Option<Vec<String>>,
     pub images: Option<Vec<String>>,
     pub output_schema: Option<String>,
+    /// Require a verified ChatGPT account for the native app-server transport.
+    ///
+    /// When true, pins the OpenAI provider and ChatGPT login method, then checks
+    /// `account/read` before any thread operation. Other transports are unchanged.
+    pub require_chatgpt_auth: Option<bool>,
+    /// Trusted native app-server thread configuration overrides.
+    ///
+    /// Replaces matching top-level owner configuration entries after generated
+    /// MCP/instruction settings. Required ChatGPT authentication pins apply last.
+    /// Nested objects replace the entire corresponding owner entry.
+    pub app_server_config: Option<HashMap<String, serde_json::Value>>,
     /// Extra arguments appended verbatim to the Codex CLI invocation.
     ///
     /// Same semantics as the Claude / Antigravity equivalents — pass any flags
     /// this crate doesn't model. Appended last, so they can override earlier
-    /// defaults.
+    /// defaults. Native app-server passes these as root options before its
+    /// subcommand; required ChatGPT authentication settings take precedence.
     pub extra_args: Option<Vec<String>>,
-    /// App-server transport only: deadline for each control step (initialize,
-    /// thread start/resume, the caller's admission acknowledgement, turn
-    /// inspection). Default 60 000 ms, capped at 300 000 ms. The turn itself is
-    /// bounded by `RunOptions::total_timeout_ms` and `idle_timeout_ms` instead.
-    pub app_server_request_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -194,7 +201,7 @@ pub struct RunOptions {
     /// Total timeout in milliseconds. No default.
     pub total_timeout_ms: Option<u64>,
 
-    /// Max consecutive tool failures before aborting. Default: 3. `0` disables the limit.
+    /// Max consecutive tool failures before aborting. Disabled when omitted or zero.
     pub max_consecutive_tool_failures: Option<u32>,
 
     /// Extra environment variables for the CLI process.
